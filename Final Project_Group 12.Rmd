@@ -1,0 +1,865 @@
+---
+title: "Director Tenure and Board Turnover: Associations with Subsequent Accruals and Stock Returns"
+subtitle: "ACCT 3112 Accounting Data Management and Analytics"
+author: "Lau Yuk Ying (3036080264), Chiu Yan Tung (3036079980)"
+date: "2026-12-02"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(lubridate)
+library(knitr)
+library(broom)
+library(stargazer)
+knitr::opts_chunk$set(warning = FALSE,echo=FALSE,message=FALSE)
+```
+
+
+```{r, include = FALSE}
+iss_raw <- read_csv("iss_directors.csv")
+glimpse(iss_raw)
+```
+
+```{r}
+iss_clean <- iss_raw %>%
+  filter(!is.na(company_id), 
+         !is.na(year), 
+         !is.na(director_detail_id)) %>%
+  filter(!is.na(dirsince), 
+         dirsince > 1900,
+         dirsince <= year) %>%
+  select(company_id, cusip, year, director_detail_id, dirsince) %>%
+  distinct() %>%
+  mutate(tenure = year - dirsince,
+         cusip6 = substr(cusip, 1, 6))
+```
+
+```{r}
+firm_year_tenure <- iss_clean %>%
+  group_by(company_id, cusip6, year) %>%
+  summarize(avg_tenure = mean(tenure)) %>%
+  ungroup()
+```
+
+```{r,include = FALSE}
+firm_year_tenure %>% count(company_id, year) %>% filter(n > 1)
+```
+
+```{r}
+board_list <- iss_raw %>%
+  filter(!is.na(company_id),
+         !is.na(year),
+         !is.na(director_detail_id)) %>%
+  select(company_id, year, director_detail_id) %>%
+  distinct()
+
+board_sizes <- board_list %>%
+  group_by(company_id, year) %>%
+  summarize(board_size = n()) %>%
+  ungroup()
+
+last_board <- board_list %>%
+  mutate(year = year + 1)
+
+keys <- c("company_id", "year", "director_detail_id")
+
+arrived <- anti_join(board_list, last_board, by = keys) %>%
+  group_by(company_id, year) %>% 
+  summarize(n_arrived = n()) %>% 
+  ungroup()
+
+departed <- anti_join(last_board, board_list, by = keys) %>%
+  group_by(company_id, year) %>% 
+  summarize(n_departed = n()) %>%
+  ungroup()
+
+last_size <- board_sizes %>%
+  mutate(year = year + 1,
+         last_board_size = board_size) %>%
+  select(company_id, year, last_board_size)
+
+firm_year_board <- firm_year_tenure %>%
+  left_join(board_sizes, 
+            by = c("company_id", "year")) %>%
+  left_join(last_size,
+            by = c("company_id", "year")) %>%
+  left_join(arrived,
+            by = c("company_id", "year")) %>%
+  left_join(departed,
+            by = c("company_id", "year")) %>%
+  mutate(n_arrived =
+           ifelse(is.na(n_arrived), 0, n_arrived),
+         n_departed =
+           ifelse(is.na(n_departed), 0, n_departed),
+         turnover = ifelse(is.na(last_board_size),NA,
+                           (n_arrived + n_departed) / 
+                             ((last_board_size + board_size) / 2))) %>%
+  filter(year >= 2007, year <= 2024)
+```
+
+```{r}
+comp_raw <- read_csv(
+  "compustat_full.csv", col_types = cols(cusip = col_character()))
+```
+
+```{r,include = FALSE}
+head(comp_raw$cusip)
+```
+
+```{r}
+comp <- comp_raw %>%
+  filter(datafmt == "STD", 
+         indfmt == "INDL", 
+         consol == "C") %>%
+  filter(!is.na(at), at > 0) %>%
+  arrange(gvkey, fyear) %>%
+  
+  group_by(gvkey) %>%
+  mutate(last_fyear = dplyr::lag(fyear), #Last year
+         last_at = dplyr::lag(at), #Last year asset
+         last_sale = dplyr::lag(sale)) %>%
+  ungroup() %>%
+  
+  mutate(cusip6 = substr(cusip, 1, 6), #First 6 digits of CUSIP
+         acc_ratio = ifelse(fyear - last_fyear == 1, 
+                            (ni - oancf) / last_at, NA),
+         sale_growth = ifelse(fyear - last_fyear == 1 &
+                                last_sale > 0,
+                              (sale - last_sale) / last_sale, NA),
+         log_assets = log(at), #Company size
+         debt_ratio = lt / at, #Leverage
+         profitability = ni / at,
+         book_to_market = ifelse(csho > 0 & abs(prcc_f) > 0,
+                        ceq / (abs(prcc_f) * csho),
+                        NA)
+  )
+```
+
+```{r}
+lo <- quantile(comp$acc_ratio, 0.01, na.rm = TRUE)
+hi <- quantile(comp$acc_ratio, 0.99, na.rm = TRUE)
+comp <- comp %>% 
+  mutate(acc_w = ifelse(acc_ratio < lo, lo, 
+                        ifelse(acc_ratio > hi, hi, acc_ratio)))
+
+lo <- quantile(comp$sale_growth, 0.01, na.rm = TRUE)
+hi <- quantile(comp$sale_growth, 0.99, na.rm = TRUE)
+comp <- comp %>% 
+  mutate(sale_growth_w = ifelse(sale_growth < lo, lo,
+                                ifelse(sale_growth > hi, hi,
+                                       sale_growth)))
+
+lo <- quantile(comp$book_to_market, 0.01, na.rm = TRUE)
+hi <- quantile(comp$book_to_market, 0.99, na.rm = TRUE)
+comp <- comp %>% 
+  mutate(btm_w = ifelse(book_to_market < lo, lo,
+                        ifelse(book_to_market > hi, hi,
+                               book_to_market)))
+```
+
+```{r}
+comp_now <- comp %>%
+  mutate(year = fyear) %>%
+  select(cusip6, year, gvkey, tic, log_assets, debt_ratio,
+         profitability, sale_growth_w, btm_w)
+
+comp_next <- comp %>%
+  filter(!is.na(gvkey), !is.na(fyear)) %>%
+  mutate(year = fyear - 1,
+         next_acc = acc_w) %>%
+  select(gvkey, year, next_acc)
+```
+
+```{r}
+crsp_raw <- read_csv(
+  "crsp.csv",
+  col_types = cols(CUSIP = col_character(),
+                   HdrCUSIP = col_character())
+)
+
+crsp_month <- crsp_raw %>%
+  mutate(year = year(MthCalDt),
+         cusip6_hist = substr(CUSIP, 1, 6),
+         cusip6_hdr = substr(HdrCUSIP, 1, 6),
+         ret = as.numeric(MthRet))
+
+```
+ 
+```{r}
+crsp_dec <- crsp_month %>%
+  filter(month(MthCalDt) == 12, 
+         !is.na(PERMNO))
+
+crsp_hist <- crsp_dec %>%
+  filter(!is.na(cusip6_hist), 
+         cusip6_hist != "") %>%
+  select(cusip6 = cusip6_hist, year, PERMNO) %>%
+  distinct()
+
+crsp_hdr <- crsp_dec %>%
+  filter(!is.na(cusip6_hdr),
+         cusip6_hdr != "") %>%
+  select(cusip6 = cusip6_hdr, year, PERMNO) %>%
+  distinct()
+
+```
+
+```{r}
+board_keys <- firm_year_board %>%
+  filter(!is.na(cusip6), cusip6 != "") %>%
+  select(cusip6, year) %>%
+  distinct()
+
+hist_unique <- crsp_hist %>%
+  group_by(cusip6, year) %>%
+  filter(n() == 1) %>%
+  ungroup()
+
+hdr_unique <- crsp_hdr %>%
+  group_by(cusip6, year) %>%
+  filter(n() == 1) %>%
+  ungroup()
+
+match_hist <- board_keys %>%
+  inner_join(hist_unique, by = c("cusip6", "year")) %>%
+  mutate(match_method = "Historical CUSIP")
+
+match_hdr <- board_keys %>%
+  anti_join(crsp_hist, by = c("cusip6", "year")) %>%
+  inner_join(hdr_unique, by = c("cusip6", "year")) %>%
+  mutate(match_method = "Header fallback")
+
+crsp_match <- bind_rows(match_hist, match_hdr)
+```
+
+```{r}
+crsp_year <- crsp_month %>%
+  filter(!is.na(PERMNO), !is.na(ret)) %>%
+  distinct(PERMNO, year, MthCalDt, ret) %>%
+  group_by(PERMNO, year) %>%
+  summarize(n_rows = n(),
+            n_months = n_distinct(month(MthCalDt)),
+            annual_ret = prod(1 + ret) - 1) %>%
+  ungroup() %>%
+  filter(n_rows == 12, n_months == 12) %>%
+  mutate(year = year - 1) %>%
+  select(PERMNO, year, next_ret = annual_ret)
+
+crsp_board <- crsp_match %>%
+  inner_join(crsp_year, by = c("PERMNO", "year"))
+```
+
+
+```{r}
+# Find duplicated years
+dup_board <- firm_year_board %>%
+  count(cusip6, year) %>%
+  filter(n > 1)
+
+dup_now   <- comp_now  %>% 
+  count(cusip6, year) %>% 
+  filter(n > 1)
+
+```
+
+```{r}
+firm_year_board <- firm_year_board %>%
+  anti_join(dup_board, by = c("cusip6", "year"))
+
+comp_now  <- comp_now  %>%
+  anti_join(dup_now,  by = c("cusip6", "year"))
+
+
+# combine 3 tables
+panel <- firm_year_board %>%
+  left_join(comp_now, 
+            by = c("cusip6", "year")) %>%
+  left_join(comp_next,
+            by = c("gvkey", "year")) %>%
+  left_join(crsp_board, 
+            by = c("cusip6", "year"))
+
+
+lo <- quantile(panel$next_ret, 0.01, na.rm = TRUE)
+hi <- quantile(panel$next_ret, 0.99, na.rm = TRUE)
+panel <- panel %>%
+  mutate(next_ret_w = 
+           ifelse(next_ret < lo, lo, ifelse(next_ret > hi, hi, next_ret)))
+```
+
+
+```{r}
+acc_sample <- panel %>%
+  filter(!is.na(next_acc),
+         !is.na(avg_tenure),
+         !is.na(turnover),
+         !is.na(log_assets),
+         !is.na(debt_ratio),
+         !is.na(profitability),
+         !is.na(board_size),
+         !is.na(sale_growth_w),
+         !is.na(btm_w))
+```
+
+
+## 1. Introduction
+### 1.1 Background and Motivation
+In recent years, board average tenure and turnover have become a significant topic in corporate governance. Investors and regulators always debate on whether companies should bring in new directors regularly. The length of the serving period of the directors impacts the firms’ management and monitoring systems. 
+
+There are two main opinions on this issue. The first one is the expertise hypothesis (Vafeas, 2003), which highlights that long serving directors accumulate an in-depth understanding of both the enterprise and the industry to provide more valuable recommendations and more stable policies. On another hand, the management-friendliness (or entrenchment) hypothesis (Vafeas, 2003) pinpoints a warning that long serving directors lack independence and lead to excessively close relationships among senior executives. It may also be unable to raise any doubts on poor performance. This situation could potentially harm earnings quality and future stock returns.
+
+Board turnover also has two sides. New directors can bring new ideas and fresh monitoring. But if many directors join or leave in one year, the board may lose firm knowledge and work less smoothly.
+
+These board features may matter for two outcomes. The first is earnings quality. If a board monitors financial reporting well or poorly, the firm’s accruals may be different in the next year. The second is future stock returns. If board features affect how well the firm is run, the stock market may respond in the next year. Therefore, this study examines whether average director tenure and board turnover are associated with next-year accruals and next-year stock returns.
+
+### 1.2 Research Questions
+This study examines the relationship between average director tenure and board turnover, and next-year earnings quality and stock returns. The sample is an unbalanced panel of U.S. publicly listed companies from 2007 to 2024. The two research questions are:
+
+1. Earnings quality: Are average director tenure and board turnover in one year associated with next-year accruals?
+2. Future stock returns: Are average director tenure and board turnover in one year associated with next-year stock returns?
+
+### 1.3 Hypotheses Development
+The expertise and entrenchment views predict effects in opposite directions, and board turnover can also have both positive and negative effects. Therefore, the hypotheses are stated as associations without a predicted sign. In each hypothesis, the board variable is measured in year t and the outcome is measured in year t+1. Two outcomes are used. Next-year accruals capture earnings quality, because a board that monitors reporting more closely may be related to different accrual levels. Next-year stock returns capture how the market values the firm after the board information becomes available.
+
+- **H1a (Board Tenure and Earnings Quality):** Average director tenure (`avg_tenure`) is associated with next-year accruals (`next_acc`).
+- **H1b (Board Turnover and Earnings Quality):** Annual board turnover (`turnover`) is associated with next-year accruals (`next_acc`).
+- **H2a (Board Tenure and Future Stock Returns):** Average director tenure (`avg_tenure`) is associated with next-year stock returns (`next_ret_w`).
+- **H2b (Board Turnover and Future Stock Returns):** Annual board turnover (`turnover`) is associated with next-year stock returns (`next_ret_w`).
+
+### 1.4 Report Structure
+The remaining of the report is organized as follows. 
+
+Section 2 describes the data and the methods. First, it introduces the ISS Directors database for board composition, the Compustat North America database for financial statements and control variables, and the CRSP Monthly Stock File for stock returns. Then it explains how the three databases are linked. ISS is linked to Compustat using the first six characters of CUSIP (cusip6) and the year. ISS is linked to CRSP through the PERMNO identifier. In this link, we use the historical CUSIP first. If there is no historical record, we use the header CUSIP. Also, this section defines the variables of average director tenure, board turnover, next-year accruals, and next-year stock returns. 
+It also explains the six control variables and the winsorization of variables at the 1st and 99th percentiles. After that, it shows how the sample falls from 26,982 company-years to 20,936 observations for the accruals model and 20,711 observations for the return model, and explains the reason for each loss. Finally, it presents the regression model, which includes year fixed effects.
+
+Section 3 presents the descriptive statistics. It reports the mean, median, standard deviation, minimum, and maximum of each variable in the two samples. It also shows the number of companies in each year, and the changes in average director tenure and board turnover from 2008 to 2024. Two histograms show the distributions. Average director tenure is right-skewed. Board turnover is concentrated near zero and has a long right tail.
+
+Section 4 reports the empirical results. First, it presents the regression results for the four hypotheses (H1a, H1b, H2a, and H2b), and explains the size and significance of the coefficients on tenure and turnover. Then, four scatterplots, drawn from the same samples as the regressions, show the raw relationship between the board variables and the next-year outcomes. Finally, a robustness check estimates the return model again after removing the observations matched through the header CUSIP. This shows whether the header CUSIP match affects the results.
+
+Section 5 discusses the findings. It links the results to the expertise view and the entrenchment view from Section 1.1, and discusses the benefits and challenges of long-serving directors and board turnover. It also explains the limitations of the study. The sample includes only U.S. listed companies. Turnover is not available for 2007. We use total accruals, not discretionary accruals. Ordinary least squares (OLS) with year fixed effects can show only associations, not causation. 
+
+Finally, Section 6 concludes by summarizing which hypotheses are supported. It also repeats that the results show associations and not causation.
+
+
+## 2. Data and Methodology
+### 2.1 Data Sources and Integration
+We construct a firm-year panel covering 2007 to 2024 by integrating three WRDS databases.
+
+The first one is the ISS Directors. It provides director-level board composition data (`company_id`, `cusip`, `year`, `director_detail_id`, and `dirsince`). Also, it yields 268,132 clean director-year observations out of 268,451 raw rows. 
+
+The second one is the Compustat North America. It provides annual financial statement and valuation data (`AT`, `LT`, `NI`, `OANCF`, `SALE`, `CEQ`, `CSHO`, and `PRCC_F`). And are filtered to standardized, industrial, consolidated records (`datafmt == "STD"`, `indfmt == "INDL"`, `consol == "C"`) with positive total assets. 
+
+The third one is the CRSP Monthly Stock File. It provides monthly stock returns (`MthRet`), compounded over 12-month periods per `PERMNO` and calendar year to measure annual and next-year stock returns.
+
+ISS director data provide the sample of 26,982 company-years for 2,674 companies from 2007 to 2024, with 1,430 to 1,544 companies in each year. Board variables come from ISS, firm controls and accruals come from Compustat, and stock returns come from CRSP. ISS does not contain a Compustat identifier, so we link ISS to Compustat on the first six characters of CUSIP (cusip6) and year, and bring the Compustat gvkey into the panel. Next-year accruals are then added using gvkey and year.
+
+Before this merge, we remove 487 Compustat records belonging to 238 cusip6-year combinations that appear more than once in the current-year controls. Different gvkeys share the same cusip6 in these cases, so the correct match cannot be determined. This affects 59 company-years (about 0.2% of the sample).
+To obtain returns, we use cusip6 and year to find each firm’s CRSP PERMNO, and then use PERMNO to compute the next calendar year’s 12-month return. We use PERMNO because one cusip6 can map to different share classes, and CRSP stores historical CUSIPs. We use the historical CUSIP first, and use the header CUSIP only for firms with no historical record.
+
+Company-years that cannot be matched to Compustat, or that have no eligible CRSP return in the next year, are excluded from the relevant model. This leaves 20,936 observations for the accruals model and 20,711 for the return model. Results therefore describe companies covered by ISS and Compustat (accruals model) or by ISS, Compustat and CRSP (return model).
+
+
+### 2.2 Variables and Control Variables
+
+```{r}
+formula_table <- data.frame(
+  Variable = c("avg_tenure", "board_size", "turnover", "next_acc",
+               "log_assets", "debt_ratio", "profitability", "sale_growth",
+               "book_to_market", "annual_ret", "next_ret", "Winsorizing"),
+  Source = c("ISS", "ISS", "ISS", "Compustat",
+             "Compustat", "Compustat", "Compustat", "Compustat",
+             "Compustat", "CRSP", "CRSP", "All"),
+  Formula = c("Mean of (year - dirsince) over directors",
+              "Distinct identified directors in ISS",
+              "((Arrived + Departed)/2) / average board size",
+              "(NI - CFO) / lagged assets, year t+1",
+              "log(AT)",
+              "LT / AT",
+              "NI / AT",
+              "(Sale - lagged Sale) / lagged Sale",
+              "CEQ / (abs(PRCC_F) x CSHO)",
+              "Product of (1 + monthly return) - 1",
+              "annual_ret in year t+1, for the matched PERMNO",
+              "Cap at 1st and 99th percentile"))
+kable(formula_table, booktabs = TRUE, caption = "Variable definitions")
+```
+
+Table 1 defines every variable used in the analysis, its data source, and how it is calculated. The two board variables come from ISS. Average director tenure (avg_tenure) is the mean of the number of years each director has served on the board (the current year minus the year the director joined, dirsince) in a company-year. Board turnover (turnover) is the average of directors who arrived and directors who left in a year, divided by the average board size of the current and previous year. A higher value means that a larger part of the board changed during the year. Board size (board_size) is the number of distinct directors in a company-year.
+
+The two outcome variables are measured in year t+1. Next-year accruals (next_acc) are net income minus operating cash flow, divided by lagged total assets. The ratio is signed, so a higher value means accruals that are higher or closer to zero. Next-year stock return (next_ret) is the 12-month return of the following calendar year, obtained by compounding the monthly returns of the matched PERMNO. Only years with all 12 monthly returns are used.
+
+The remaining variables are controls from Compustat. They are firm size (log of total assets), leverage (total liabilities divided by total assets), profitability (net income divided by total assets), sales growth, and book-to-market. All continuous outcome and control variables that are winsorized are capped at the 1st and 99th percentiles to reduce the effect of extreme values.
+
+**Variable Definitions**
+```{r}
+set.seed(1)
+panel %>%
+  select(tic, year, avg_tenure, turnover, board_size, next_acc, next_ret_w) %>%
+  sample_n(15) %>%
+  arrange(tic, year) %>%
+  kable(booktabs = TRUE, digits = 3, caption = "Sample of the final panel")
+```
+This table shows 15 company-years randomly selected from the final panel of 26,982 company-years. Each row is one company in one year. The columns show the company ticker (tic), the year, the two board variables (avg_tenure and turnover), board size, and the two outcomes measured in the next year (next_acc and next_ret_w). For example, a company with avg_tenure of 7.333 and turnover of 0.000 in 2018 has a next_acc of -0.163 and a next_ret_w of 0.006 in 2019.
+
+The turnover is NA for PLFE in 2007 because the previous year’s board is not available, and for CRVL in 2008 because it has no ISS record in 2007.) The next_acc is NA for the last two rows because those company-years have no matching Compustat record. These rows are removed from the regressions that need the missing variable, as described in Section 2.3.
+
+### 2.2.2 Control Variables
+```{r}
+control_table <- data.frame(
+  Variable = c("log_assets", "debt_ratio", "profitability", "board_size",
+               "sale_growth_w", "btm_w", "factor(year)"),
+  Reason = c("Firm size; large firms differ in reporting and returns",
+             "Leverage; debt can affect reporting choices",
+             "Performance is related to accruals and returns",
+             "Board size may change monitoring and tenure",
+             "Growth firms tend to have larger accruals",
+             "Valuation; a common return control",
+             "Year-wide shocks, such as 2008"))
+kable(control_table, booktabs = TRUE)
+```
+
+
+```{r}
+ret_sample <- panel %>%
+  filter(!is.na(next_ret_w),
+         !is.na(avg_tenure),
+         !is.na(turnover),
+         !is.na(log_assets),
+         !is.na(debt_ratio),
+         !is.na(profitability),
+         !is.na(board_size),
+         !is.na(sale_growth_w),
+         !is.na(btm_w))
+```
+
+
+### 2.3 Sample Construction
+
+To construct the sample, we keep only company-years with non-missing values for all variables used in each model. The accruals and return models use different outcome variables, so the two samples have different sizes.
+
+The CRSP file contains 17,475 duplicate PERMNO-month records, and in every case the duplicated returns are identical. Because our annual return requires exactly 12 monthly returns, these duplicates would cause valid years to be dropped. We therefore keep one record for each PERMNO and month before compounding the monthly returns into annual returns. After removing the duplicates, 20,711 company-years have an eligible next-year return.
+
+```{r}
+n0 <- nrow(panel)
+n1 <- panel %>% filter(
+  !is.na(avg_tenure), 
+  !is.na(board_size), 
+  !is.na(turnover)) %>% 
+  nrow()
+n2 <- panel %>% filter(
+  !is.na(avg_tenure), 
+  !is.na(board_size), 
+  !is.na(turnover),
+  !is.na(log_assets), 
+  !is.na(debt_ratio), 
+  !is.na(profitability),
+  !is.na(sale_growth_w),
+  !is.na(btm_w)) %>%
+  nrow()
+n3 <- nrow(acc_sample)
+n4 <- nrow(ret_sample)
+```
+
+```{r}
+data.frame(Step = c("All company-years",
+                    "Has tenure, board size and turnover",
+                    "Also has Compustat controls",
+                    "Also has next-year accruals (accruals sample)",
+                    "Also has next-year return (return sample)"),
+           N = c(n0, n1, n2, n3, n4)) %>%
+  kable(booktabs = TRUE,caption = "Sample construction")
+```
+
+```{r}
+has_turn <- panel %>% filter(
+  !is.na(avg_tenure), !is.na(board_size), !is.na(turnover))
+
+has_ctrl <- panel %>% filter(
+  !is.na(avg_tenure), !is.na(board_size), !is.na(turnover),
+  !is.na(log_assets), !is.na(debt_ratio), !is.na(profitability),
+  !is.na(sale_growth_w), !is.na(btm_w))
+
+#do not have turnover
+r1 <- panel %>% filter(is.na(turnover), year == 2007) %>% nrow()
+r2 <- n0 - n1 - r1
+
+# do not have control variables
+r3a <- has_turn %>% inner_join(dup_now, by = c("cusip6", "year")) %>% nrow()
+r3 <- has_turn %>% filter(is.na(gvkey)) %>% nrow()
+r3b <- r3 - r3a
+r4 <- n1 - n2 - r3
+
+# What is missing in both model
+r5 <- has_ctrl %>% filter(is.na(next_acc)) %>% nrow()
+r6 <- has_ctrl %>% anti_join(crsp_match, by = c("cusip6", "year")) %>% nrow()
+r7 <- n2 - n4 - r6
+
+```
+
+```{r}
+data.frame(
+  Stage = c("1", "1", "2", "2", "2", "3 (accruals)", "3 (return)", "3 (return)"),
+  Reason = c("lost in 2007",
+           "Lost after 2007 (no prior-year ISS record)",
+           "Compustat: duplicate cusip6-year",
+           "Compustat: no match",
+           "Compustat: missing control",
+           "No next-year accruals",
+           "CRSP: no unique PERMNO",
+           "CRSP: no 12-month next-year return"),
+  Samples_Lost = c(r1, r2, r3a, r3b, r4, r5, r6, r7),
+  Remaining_Samples = c(n0 - r1, n1, n1 - r3a, n1 - r3, n2, n3, n2 - r6, n4)) %>%
+  kable(booktabs = TRUE, col.names = c("Stage","Reason","Samples lost", "Remaining samples"))
+```
+
+The table above shows how observations are lost at each step, reducing the sample from 26,982 company-years in the panel to 20,936 for the accruals model and 20,711 for the return model.
+
+First, 2,827 company-years are lost because they do not have turnover. 1,430 are in 2007. This is the first year of the data, so the previous year’s director data are not available. The other 1,397 are after 2007. These company-years have no ISS record in the previous year, for example, newly added companies or companies with a gap in ISS coverage.
+
+Second, 2,509 company-years are lost because they do not have complete control variables from Compustat. Of these, 59 are excluded because of duplicate cusip6-year records in Compustat, 2,368 have no matching Compustat record for other reasons, and 82 are matched but are missing at least one control variable.
+
+Third, 710 company-years are lost from the accruals model because they do not have next-year accruals.
+
+935 company-years are lost from the return model because they do not have a usable next-year stock return. Of these, 364 cannot be matched to a unique PERMNO in CRSP, and 571 are matched but do not have 12 complete monthly returns in the next year.
+
+```{r}
+both <- inner_join(acc_sample, ret_sample, by = c("company_id", "year")) %>% nrow()
+acc_only <- nrow(acc_sample) - both
+ret_only <- nrow(ret_sample) - both
+
+data.frame(
+  Sample = c("In both samples",
+             "Accruals sample only",
+             "Return sample only",
+             "Accruals sample (total)",
+             "Return sample (total)"),
+  N = c(both, acc_only, ret_only, nrow(acc_sample), nrow(ret_sample))) %>%
+  kable(booktabs = TRUE,caption = "Overlap between the accruals sample and the return sample")
+```
+
+The accruals sample has 20,936 company-years and the return sample has 20,711. The table above shows how the two samples overlap. 20,544 company-years are in both samples, 392 are only in the accruals sample, and 167 are only in the return sample. The two samples overlap to a large extent, so the two columns of Table 5 are estimated mainly on the same company-years.
+
+### 2.4 Model Specification
+
+The regression model is: 
+$$
+Y_{i,t+1} = \beta_0 + \beta_1 \text{Tenure}_{i,t} + \beta_2 \text{Turnover}_{i,t}
++ \sum_{k=1}^{6} \gamma_k \text{Control}_{k,i,t} + \delta_t + \varepsilon_{i,t+1}
+$$
+
+Two regression models are used. In the first model, the outcome is next-year accruals (next_acc). In the second model, the outcome is next-year stock return (next_ret_w). Both models use the same explanatory variables.
+
+In the model, Tenure is the average director tenure (avg_tenure) and Turnover is the board turnover (turnover). Both are measured in year t. The outcome is measured in year t+1. So the board information comes one year before the outcome.
+
+The model also has six control variables: log_assets, debt_ratio, profitability, board_size, sale_growth_w and btm_w. These variables may affect both the board and the outcome, so they are added to the model. The model also includes year fixed effects ($\delta_t$). This means that the model controls for events in each year, for example the 2008 financial crisis. The last term ($\varepsilon_{i,t+1}$) is the error term. It includes other factors that are not in the model.
+
+The main coefficients are $\beta_1$ and $\beta_2$. $\beta_1$ shows the change in the outcome when average tenure increases by one year. $\beta_2$ shows the change in the outcome when turnover increases by one unit. $\beta_1$ is used to test H1a and H2a, and $\beta_2$ is used to test H1b and H2b. The model is estimated by ordinary least squares (OLS) using the lm() function. The results show association only. They do not show that tenure or turnover causes the outcomes. 
+
+## 3. Descriptive Statistics
+
+This section describes the data before the regression analysis. Section 3.1 shows the summary statistics of the two samples. Section 3.2 shows the number of companies and the average board variables in each year. Section 3.3 shows the distribution of average tenure and board turnover
+
+### 3.1. Summary Statistics: Accruals Sample (N = 20,936)
+```{r}
+acc_sample %>%
+  select(avg_tenure, turnover, board_size, next_acc,
+         log_assets, debt_ratio, profitability, sale_growth_w,
+         btm_w) %>%
+  pivot_longer(
+    cols = everything(), 
+    names_to = "variable",
+    values_to = "value") %>%
+  group_by(variable) %>%
+  summarize(n = n(),
+            mean = mean(value),
+            median = median(value),
+            sd = sd(value),
+            min = min(value),
+            max = max(value)) %>%
+  kable(booktabs = TRUE, digits = 3)
+```
+
+### Summary Statistics: Returns Sample (N = 20,711)
+```{r}
+ret_sample %>%
+  select(avg_tenure, turnover, board_size, next_ret_w,
+         log_assets, debt_ratio, profitability, sale_growth_w, btm_w) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "variable", 
+    values_to = "value") %>%
+  group_by(variable) %>%
+  summarize(n = n(),
+            mean = mean(value),
+            median = median(value),
+            sd = sd(value),
+            min = min(value),
+            max = max(value)) %>%
+  kable(booktabs = TRUE, digits = 3)
+```
+
+The two tables above show that the accruals sample (N = 20,936) and the return sample (N = 20,711) are very similar. The board variables and the control variables have almost the same mean, median and standard deviation in both samples.
+
+The average director tenure is about 9 years (mean 8.97 in the accruals sample and 8.91 in the return sample). The median is slightly lower, at about 8.4 years, so a few companies with very long tenure raise the mean. The longest average tenure is 31 years. The standard deviation is about 3.8 years.
+
+The mean of board turnover is 0.166 and the median is 0.118. That is, for a typical company-year, about 12% to 17% of the board changes in one year. The maximum is 1.789, which means that some boards change by a large amount in one year. The average board size is about 9.5 directors.
+
+For the outcome variables, the mean of next-year accruals is -0.049 and the median is -0.042. So accruals are negative for most company-years. The mean of next-year winsorized return is 0.134 and the median is 0.109, with a standard deviation of 0.359. The minimum (-0.743) and the maximum (1.454) are the limits after winsorizing at the 1st and 99th percentiles.
+
+### 3.2. Number of Companies in Each Year
+```{r}
+panel %>%
+  summarize(firm_years = n(), 
+            companies = n_distinct(company_id),
+            first_year = min(year), 
+            last_year = max(year)) %>%
+  kable(booktabs = TRUE)
+```
+
+The final panel has 26,982 company-years from 2,674 companies, from 2007 to 2024.
+
+```{r}
+panel %>%
+  filter(year > 2007) %>%
+  group_by(year) %>%
+  summarize(companies = n(),
+            avg_tenure = mean(avg_tenure),
+            avg_turnover = mean(turnover, na.rm = TRUE)) %>%
+  kable(booktabs = TRUE, digits = 3)
+```
+
+The table shows the number of companies and the average of the two board variables in each year from 2008 to 2024. 2007 is not included because turnover needs the board of the previous year. The number of companies is between 1,460 (in 2008) and 1,544 (in 2023).
+
+The average tenure goes up from 8.64 years in 2008 to 9.29 years in 2012, and then goes down to 8.10 years in 2022. It is 8.17 years in 2024. The average turnover is the lowest in 2010 (0.134) and the highest in 2014 (0.200). It is 0.165 in 2024. These changes show that the board variables are different from year to year. This is also a reason why year fixed effects are included in the regressions.
+
+## 3.3 Graphs
+### Average Tenure Histogram
+
+The histogram of average director tenure is right-skewed. Most company-years have an average tenure between 5 and 12 years, and only a small number of company-years have a tenure above 20 years. This aligns with the summary statistics (mean of 8.97 is higher than the median   of 8.44).
+
+```{r}
+acc_sample %>%
+  ggplot(aes(x = avg_tenure)) +
+  geom_histogram(bins = 30) +
+  labs(x = "Average director tenure (years)",
+       y = "Number of company-years") +
+  ggtitle("Distribution of average director tenure") +
+  theme_bw()
+```
+
+### Turnover Histogram
+The histogram of board turnover has a large number of observations near zero and a long tail on the right. In the accruals sample, 6,971 of the 20,936 company-years (about one third) have zero turnover, which means that no director joined or left the board in that year. Only 98 company-years have a turnover of 1 or higher.
+
+```{r}
+acc_sample %>%
+  ggplot(aes(x = turnover)) +
+  geom_histogram(bins = 30) +
+  labs(x = "Board turnover",
+       y = "Number of company-years") +
+  ggtitle("Distribution of board turnover") +
+  theme_bw()
+```
+
+## 4. Results
+### 4.1. Regression Results
+```{r, results='asis'}
+reg_acc <- 
+  lm(next_acc ~ avg_tenure + turnover + log_assets + debt_ratio +
+                profitability + board_size + sale_growth_w + btm_w +
+       factor(year),
+     data = acc_sample)
+
+reg_ret <- 
+  lm(next_ret_w ~ avg_tenure + turnover + log_assets + debt_ratio +
+                profitability + board_size + sale_growth_w + btm_w + 
+       factor(year),
+              data = ret_sample)
+
+```
+
+```{r, results='asis'}
+stargazer(reg_acc, reg_ret, 
+          header = FALSE, no.space = TRUE,
+          omit = "factor",
+          title = "Regression results: board tenure, turnover, and next-year outcomes",
+          digits = 4, label = "tab:reg_main")
+```
+
+Table 5 reports the regression results for the accruals model (column 1) and the return model (column 2). Both models include six control variables and year fixed effects. The accruals model uses 20,936 observations and has an R² of 0.0697. The return model uses 20,711 observations and has an R² of 0.1616.
+
+For H1a, average director tenure (avg_tenure) is positively associated with next-year accruals (next_acc). The coefficient is 0.0013 with a standard error of 0.0001, and it is significant at the 1% level. A one standard deviation increase in tenure (3.774 years in the accruals sample) is associated with an increase of about 0.005 in next-year accruals. This is about 7% of the standard deviation of next_acc (0.071). Because accruals are signed and their mean is negative (-0.049), a positive coefficient means that accruals are higher, or closer to zero, when tenure is longer. We do not interpret this alone as better or worse earnings quality. For H1b, the coefficient on turnover is -0.0003 and is not significant, so we find no association between board turnover and next-year accruals.
+
+For H2a and H2b, neither variable is significant in the return model at the 5% level. The coefficient on avg_tenure is 0.0011 (standard error 0.0007), and the coefficient on turnover is -0.0017 (standard error 0.0131). Therefore, we find no support for H2a and H2b. Among the control variables, profitability is positive and significant in both models. Firm size, debt ratio, and board size are positive and significant in the accruals model. Our results show associations only and do not show that tenure or turnover causes the outcomes.
+
+### 4.2 Scatterplots
+
+The small table under each figure shows the sample size and some counts. For tenure, n_5_to_12 is the number of company-years with average tenure from 5 to 12 years, and n_over_20 is the number with more than 20 years. For turnover, n_zero is the number with zero turnover, n_at_least_1 is the number with turnover of 1 or more, and n_below_0_5 is the number below 0.5.
+
+```{r}
+acc_sample %>%
+  ggplot(aes(x = avg_tenure, y = next_acc)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(x = "Average director tenure (years)", y = "Next-year accruals") +
+  ggtitle("Tenure and next-year accruals") +
+  theme_bw()
+```
+
+```{r}
+acc_sample %>%
+  summarize(n = n(),
+            lowest_acc = min(next_acc),
+            highest_acc = max(next_acc),
+            n_5_to_12 = sum(avg_tenure >= 5 & avg_tenure <= 12),
+            n_over_20 = sum(avg_tenure > 20)) %>%
+  kable(booktabs = TRUE, digits = 3)
+```
+
+### Tenure and Next-year Accruals
+This scatterplot illustrates the relationship between the average director tenure (`avg_tenure`) and their next-year accruals (`next_acc`). A broad and dense cloud around 5 to 12 years of tenure is formed across a wide range of accruals. After 20 years, the longer-tenure boards become increasingly sparse.
+
+The blue linear trend line slopes gently upward from left to right. It tells that higher average tenure is associated with marginally higher accruals in raw bivariate terms. But, the large vertical spread at every tenure level indicates that tenure alone has limited predictive power, which aligns with the positive and statistically significant `avg_tenure` coefficient in Table 5 (`0.0013`, $p < 0.01$).
+
+### Tenure and Next-year Stock Return
+This scatterplot illustrates the relationship between the average director tenure (`avg_tenure`) and their next-year stock return (`next_ret_w`). The horizontal bands at the top (`1.454`) and bottom (`-0.743`) reflect the winsorizing at the 1st and 99th percentiles. A broad and dense cloud around 5 to 12 years of tenure is formed across a wide range of annual returns. After 20 years, the longer-tenure boards become increasingly sparse.
+
+The blue linear trend line slopes gently upward from left to right. It tells that higher average tenure is associated with marginally higher average returns in raw bivariate terms. But, the large vertical spread at every tenure level indicates that tenure alone has limited predictive power, which is consistent with the weak evidence in Table 5, that the coefficient (0.0011) is significant only at the 10% level (p = 0.083).
+
+```{r}
+ret_sample %>%
+  ggplot(aes(x = avg_tenure, y = next_ret_w)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(x = "Average director tenure (years)", y = "Next-year return (winsorized)") +
+  ggtitle("Tenure and next-year return") +
+  theme_bw()
+```
+
+```{r}
+ret_sample %>%
+  summarize(n = n(),
+            lowest_return = min(next_ret_w),
+            highest_return = max(next_ret_w),
+            n_5_to_12 = sum(avg_tenure >= 5 & avg_tenure <= 12),
+            n_over_20 = sum(avg_tenure > 20)) %>%
+  kable(booktabs = TRUE, digits = 3)
+```
+
+### Turnover and Next-year Accruals
+This scatterplot illustrates the relationship between the annual board turnover (`turnover`) and their next-year accruals (`next_acc`). At `turnover = 0.0`, there is a heavy vertical concentration, which reflects the firm-years with zero board arrivals or departures. At lower turnover levels, there are discrete vertical bands. At `turnover >= 1.0`, there are increasingly sparse observations.
+
+The blue linear trend line slopes almost completely flat across the full range of board turnover. It confirms the absence of a meaningful linear relationship between board turnover and next-year accruals, which in line with the statistically insignificant estimate (`-0.0003`) in Table 5. 
+
+```{r}
+acc_sample %>%
+  ggplot(aes(x = turnover, y = next_acc)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(x = "Board turnover", y = "Next-year accruals") +
+  ggtitle("Turnover and next-year accruals") +
+  theme_bw()
+```
+
+
+```{r}
+acc_sample %>%
+  summarize(n = n(),
+            n_zero = sum(turnover == 0),
+            n_at_least_1 = sum(turnover >= 1)) %>%
+  kable(booktabs = TRUE)
+```
+
+### Turnover and Next-year Stock Return
+This scatterplot illustrates the relationship between the annual board turnover (`turnover`) and their next-year stock returns (`next_ret_w`). Between `turnover = 0.0` or below `0.5`, most firm-years clustered. When extending toward `turnover = 1.789`, there are wide return dispersion across all turnover levels and sparse observations.
+
+The blue linear trend line slopes very slightly downward and remains nearly horizontal. It indicates that higher board turnover does not systematically translate into higher or lower next-year stock returns, which in line the insignificant regression coefficient (`-0.0017`) in Table 5.
+
+```{r}
+ret_sample %>%
+  ggplot(aes(x = turnover, y = next_ret_w)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(x = "Board turnover", y = "Next-year return (winsorized)") +
+  ggtitle("Turnover and next-year return") +
+  theme_bw()
+```
+
+```{r}
+ret_sample %>%
+  summarize(n = n(),
+            n_below_0_5 = sum(turnover < 0.5),
+            max_turnover = max(turnover)) %>%
+  kable(booktabs = TRUE, digits = 3)
+```
+
+### 4.3. Robustness Check
+#### Sensitivity Check
+```{r, results = "asis"}
+ret_sample %>%
+  group_by(match_method) %>%
+  summarize(n = n()) %>%
+  kable(booktabs = TRUE,caption="Number of company-years by CRSP match method")
+```
+
+Of the 20,711 company-years in return sample, 20,641 observations were matched using CUSIP. 70 observations were matched using HdrCUSIP fallback.
+
+```{r, results = "asis"}
+ret_hist <- ret_sample %>%
+  filter(match_method == "Historical CUSIP")
+
+reg_ret_hist <- lm(
+  next_ret_w ~ avg_tenure + turnover + log_assets + debt_ratio +
+    profitability + board_size + sale_growth_w + btm_w +
+    factor(year),
+  data = ret_hist)
+
+stargazer(
+  reg_ret, reg_ret_hist, header = FALSE, no.space = TRUE,
+  omit = "factor",
+          column.labels = c(
+            "Main sample", "Historical CUSIP only"),
+  title = "Return model with and without the HdrCUSIP fallback",
+  digits = 4)
+```
+
+Table 6 shows that 70 of the 20,711 company-years in the return sample are matched through the header CUSIP. Table 7 compares the main return model with the model that keeps only the 20,641 historical CUSIP matches. The coefficient on avg_tenure is 0.0011 in both columns, and the coefficient on turnover changes from -0.0017 to -0.0031. Neither variable is significant at the 5% level in either column, and R² is 0.1616 in both. Therefore, the 70 header CUSIP matches do not change the conclusion for H2a and H2b.
+
+## 5. Challenges, Benefits, and Limitations
+
+For H1a, longer average director tenure is associated with higher next-year accruals (0.0013, p < 0.01). Because accruals are signed and mostly negative (mean = -0.049), this means that accruals are closer to zero when tenure is longer. This pattern can fit the expertise view, in which experienced directors know the firm well. It can also fit the entrenchment view, in which long-serving directors monitor management less strictly. The data cannot separate the two views, so the result does not support one view over the other. For H2a, the association between tenure and next-year returns is weak. The coefficient (0.0011) is significant only at the 10% level (p = 0.083), so H2a is not supported at the 5% level.
+
+For H1b and H2b, board turnover is not associated with next-year accruals (-0.0003) or returns (-0.0017). This is consistent with turnover having two opposite sides: new directors can bring fresh monitoring, but a large change can also disrupt the board. On average, these two effects may offset each other. The study cannot test this explanation, because it does not separate different types of turnover.
+
+Board average tenure and turnover shape corporate governance through both potential benefits and practical challenges, while the empirical design also carries methodological limitations.
+
+In terms of the benefits, longer average director tenure (`avg_tenure`) supports continuity in oversight because it helps build board stability, firm-specific knowledge, and institutional memory. Meanwhile, board turnover (`turnover`) can introduce new viewpoints and prevent stagnation. In contrast, prolonged tenure may create familiarity or entrenched dynamics that weaken critical scrutiny, but frequent turnover can disrupt board cohesion and consistent monitoring across years.
+
+There are several data and methodological limitations. Firstly, the sample only covers the U.S. publicly listed firms from 2007 to 2024 with valid ISS, Compustat, and CRSP coverage. So, it does not cover private companies, smaller or unmatched firms, or non-U.S. markets, and the results may not generalize to them. Secondly, although `gvkey` linkage for next-year accruals and `HdrCUSIP` fallback for CRSP are used to merge board variables, current-year controls, and CRSP returns on `cusip6` and year, there are still unmatched records or minor identification noise. Also, `turnover` cannot be observed in 2007 because it requires prior-year board composition, and the ISS data start in 2007. This removes 1,430 company-years (about 5.3% of the panel) from the regressions. Thirdly, board turnover is measured as the average of arrivals and departures divided by average board size. But, it does not distinguish between voluntary retirements, forced exits, or independent versus insider director changes. Moreover, the total accruals (`(NI - CFO) / lagged AT`) are used rather than discretionary accruals, so the measure captures total accruals and not only the part that managers can choose. Lastly, the Ordinary Least Squares regressions with year fixed effects capture linear one-year associations rather than establishing strict causality or potential non-linear governance effects.
+
+## 6. Conclusion
+This study investigated whether the average board tenure of U.S. listed companies from 2007 to 2024 and the annual board turnover rate are related to the subsequent company performance. We especially focus on the earnings quality and stock return. By combining the director-level governance records of ISS directors with the financial statement data of Compustat North America and the monthly return series of CRSP, we built a comprehensive panel of 26,982 company years of 2,674 companies. As a result, we have 20,936 complete company annual observations for the accrual analysis and 20,711 observations for the stock return analysis.
+ 
+Our empirical findings provide limited evidence of associations between board characteristics and outcomes. There are some different control variables, including the company size, board size, leverage, profitability, sales growth, book market ratio, and annual fixed effect. The results are as follows: there is statistically significant support for **H1a** that the average board tenure (`avg_tenure`) is positively correlated with the total amount of accrued signed next year $(\\beta = 0.0013, p < 0.01)$. It indicates that companies with a longer board tenure have fewer negative accruals in the next financial year. In contrast, there is no statistically significant support for **H1b**, **H2a** or **H2b** at a significance level of 5%. There is no obvious linear relationship between the annual board turnover (`turnover`) and next year's accrual and stock return. The positive coefficient of `avg_tenure` in the return (=0.0011) is significant only at the 10% level (p = 0.083). To check the CRSP identifier matching, a sensitivity check was also carried out. After removing the 70 observations matched by the HdrCUSIP fallback, the coefficient on avg_tenure remains 0.0011 and the conclusions for H2a and H2b do not change (Table 7).
+
+
+```{r}
+summary_table <- tibble(
+  Hypothesis = c("H1a", "H1b", "H2a", "H2b"),
+  Governance_variable = c("avg_tenure", "turnover", "avg_tenure", "turnover"),
+  Outcome = c("next_acc", "next_acc", "next_ret_w", "next_ret_w"),
+  Coefficient = c(0.0013, -0.0003, 0.0011, -0.0017),
+  Result = c("Significant at 1%", "Not significant", "Significant at 10% only", "Not significant"),
+  Supported = c("Yes", "No", "No (at 5%)", "No")
+)
+
+summary_table %>%
+  kable(booktabs = TRUE, digits = 4,
+        col.names = c("Hypothesis", "Governance variable", "Outcome", "Coefficient", "Result", "Supported?"),
+        caption = "Summary of hypothesis tests")
+```
+
+To conclude, the findings may be of interest to boards of directors, institutional investors, and governance regulators. Board turnover is not associated with next-year accruals or stock returns in this sample, so the results do not show that frequent board refreshment is linked to better outcomes. Longer average tenure is associated with higher (less negative) next-year accruals, but the results do not show whether this reflects expertise or entrenchment, and they do not show causation. Future work can test non-linear tenure effects and separate independent directors from inside directors.
+
+## Reference
+Vafeas, N. (2003). Length of board tenure and outside director independence. Journal of Business Finance & Accounting, 30(7–8), 1043–1064. https://doi.org/10.1111/1468-5957.05525
